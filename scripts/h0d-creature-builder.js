@@ -3392,6 +3392,16 @@ async function buildCreature(creatureKey, {mutationKeys=[], mode="update"}={}) {
   const def = CREATURES.get(creatureKey);
   if (!def) throw new Error(`Créature non enregistrée : ${creatureKey}`);
 
+  // H0D-01B P0 : refus conservatoire de la reconstruction destructrice
+  // d'un Actor existant, jusqu'à la maintenance vérifiable H0D-07.
+  const findExisting = () => Array.from(game.actors ?? []).find(a =>
+    a.getFlag(MODULE_ID,"generated") === true &&
+    a.getFlag(MODULE_ID,"creatureKey") === creatureKey
+  );
+  let actor = findExisting();
+  if (actor && mode === "skip") return actor;
+  if (actor) throw new Error("H0D P0 : reconstruction d'un Actor existant suspendue ; utiliser Ignorer ou les outils ciblés.");
+
   const actorTemplate = template(TEMPLATE_KEYS.actor);
   const root = await ensureFolder(ROOT_FOLDER);
   const biomeFolder = await ensureFolder(def.biomeFolder || SOURCE_BIOME, root.id);
@@ -3399,23 +3409,11 @@ async function buildCreature(creatureKey, {mutationKeys=[], mode="update"}={}) {
   const threat = Number(def.actor?.props?.H0D_Creature_Menace ?? 0);
   const threatFolder = await ensureFolder(`Menace ${threat}`, variantFolder.id);
 
-  let actor = Array.from(game.actors ?? []).find(a =>
-    a.getFlag(MODULE_ID,"generated") === true &&
-    a.getFlag(MODULE_ID,"creatureKey") === creatureKey
-  );
-
+  // Relecture après les attentes ; ne constitue pas un verrou multijoueur.
+  actor = findExisting();
   if (actor && mode === "skip") return actor;
-  if (actor && mode === "replace") { await actor.delete(); actor = null; }
-
+  if (actor) throw new Error("H0D P0 : un Actor correspondant est apparu pendant la préparation ; relancer après contrôle MJ.");
   const oldImages = new Map();
-  if (actor) {
-    for (const i of actor.items ?? []) {
-      if (i.getFlag(MODULE_ID,"generated") !== true) continue;
-      oldImages.set(`${i.getFlag(MODULE_ID,"kind")}::${i.getFlag(MODULE_ID,"entryKey")}`, i.img);
-    }
-    const generated = Array.from(actor.items ?? []).filter(i => i.getFlag(MODULE_ID,"generated") === true);
-    if (generated.length) await actor.deleteEmbeddedDocuments("Item", generated.map(i => i.id));
-  }
 
   if (!actor) {
     const sys = systemFromTemplate(actorTemplate);
