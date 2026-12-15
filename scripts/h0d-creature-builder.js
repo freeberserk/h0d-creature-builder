@@ -3285,16 +3285,67 @@ function systemFromTemplate(t) {
   return s;
 }
 
-async function forceTemplateAndProps(doc, t, props) {
+// H0D-01B: structural equipment defaults are supplied by Template Manager.
+function prepareGeneratedEquipmentProps(t,kind,props){
+  const values=clone(props??{});
+  if(!["weapon","armor"].includes(kind))return values;
+  const api=tmApi();
+  if(typeof api?.planEquipmentImprovementDefaults!=="function")
+    throw new Error("H0D : Template Manager compatible avec l'initialisation des améliorations requis.");
+  const plan=api.planEquipmentImprovementDefaults(t,values);
+  if(plan?.applicable!==true || !plan.additions || typeof plan.additions!=="object")
+    throw new Error("H0D : template d'arme ou d'armure non reconnu pour les améliorations.");
+  for(const [key,value] of Object.entries(plan.additions)){
+    if(Object.hasOwn(values,key))throw new Error("H0D : initialisation non additive : "+key);
+    values[key]=clone(value);
+  }
+  return values;
+}
+
+function creatureEquipmentIdentity(kind,key){
+  if(!["weapon","armor","object","resource","modifier"].includes(kind)||typeof key!=="string"||!key.trim())
+    throw new Error("H0D : identité d'équipement créature invalide.");
+  return JSON.stringify([kind,key]);
+}
+
+function indexCreatureEquipmentPlans(rows,payload){
+  if(rows.length!==payload.length)throw new Error("H0D : plan équipement incomplet.");
+  const plans=new Map();
+  for(let i=0;i<rows.length;i++){
+    const row=rows[i],flags=payload[i]?.flags?.[MODULE_ID];
+    const identity=creatureEquipmentIdentity(row.kind,row.entry.key);
+    if(plans.has(identity)||creatureEquipmentIdentity(flags?.kind,flags?.entryKey)!==identity)
+      throw new Error("H0D : identité équipement dupliquée ou incohérente : "+identity);
+    plans.set(identity,row);
+  }
+  return plans;
+}
+
+function matchCreatureEquipment(plans,created){
+  if(created.length!==plans.size)throw new Error("H0D : création équipement incomplète.");
+  const docs=new Map(),ids=new Set();
+  for(const doc of created){
+    const identity=creatureEquipmentIdentity(doc.getFlag(MODULE_ID,"kind"),doc.getFlag(MODULE_ID,"entryKey"));
+    if(!plans.has(identity)||docs.has(identity)||!doc.id||ids.has(doc.id))
+      throw new Error("H0D : identité équipement créée inconnue ou dupliquée : "+identity);
+    docs.set(identity,doc);ids.add(doc.id);
+  }
+  return Array.from(plans,([identity,row])=>({doc:docs.get(identity),row}));
+}
+
+async function forceTemplateAndProps(doc, t, props, kind=null) {
+  const prepared=prepareGeneratedEquipmentProps(t,kind,props);
   const base = clone(t.system ?? {});
   base.template = t.id;
   base.templateSystemUniqueVersion = templateVersion(t);
   if (Object.prototype.hasOwnProperty.call(base, "uniqueId")) base.uniqueId = doc.system?.uniqueId || foundry.utils.randomID();
+  if(["weapon","armor"].includes(kind))
+    base.props=foundry.utils.mergeObject(clone(base.props??{}),clone(prepared),{inplace:false,insertKeys:true,overwrite:true});
   await doc.update({system:base});
   await doc.update({
     "system.template":t.id,
     "system.templateSystemUniqueVersion":templateVersion(t),
-    "system.props":clone(props ?? {})
+    "system.props":clone(prepared)
   });
 }
 
@@ -3306,11 +3357,14 @@ function itemTemplateForKind(kind) {
 function itemData(entry, kind, imgOverride=null) {
   const t = itemTemplateForKind(kind);
   if (!t) throw new Error(`Template ${kind} introuvable via H0D Template Manager.`);
+  const system=systemFromTemplate(t);
+  if(["weapon","armor"].includes(kind))
+    system.props=prepareGeneratedEquipmentProps(t,kind,entry.props);
   return {
     name:entry.name,
     type:"equippableItem",
     img:imgOverride || entry.img || t.img || "icons/svg/item-bag.svg",
-    system:systemFromTemplate(t),
+    system,
     flags:{[MODULE_ID]:{generated:true, kind, entryKey:entry.key, sourceTemplateId:t.id, ...(entry.component ? {bioComponent:clone(entry.component)} : {})}}
   };
 }
@@ -3392,31 +3446,30 @@ async function buildCreature(creatureKey, {mutationKeys=[], mode="update"}={}) {
   const def = CREATURES.get(creatureKey);
   if (!def) throw new Error(`Créature non enregistrée : ${creatureKey}`);
 
+  // H0D-01B P0 : refus conservatoire de la reconstruction destructrice
+  // d'un Actor existant, jusqu'à la maintenance vérifiable H0D-07.
+  const findExisting = () => Array.from(game.actors ?? []).find(a =>
+    a.getFlag(MODULE_ID,"generated") === true &&
+    a.getFlag(MODULE_ID,"creatureKey") === creatureKey
+  );
+  let actor = findExisting();
+  if (actor && mode === "skip") return actor;
+  if (actor) throw new Error("H0D P0 : reconstruction d'un Actor existant suspendue ; utiliser Ignorer ou les outils ciblés.");
+
   const actorTemplate = template(TEMPLATE_KEYS.actor);
+  const rows=assembledEntries(def,mutationKeys);
+  const payload=rows.map(({kind,entry})=>itemData(entry,kind));
+  const plans=indexCreatureEquipmentPlans(rows,payload);
   const root = await ensureFolder(ROOT_FOLDER);
   const biomeFolder = await ensureFolder(def.biomeFolder || SOURCE_BIOME, root.id);
   const variantFolder = await ensureFolder(def.variantFolder || "Autres", biomeFolder.id);
   const threat = Number(def.actor?.props?.H0D_Creature_Menace ?? 0);
   const threatFolder = await ensureFolder(`Menace ${threat}`, variantFolder.id);
 
-  let actor = Array.from(game.actors ?? []).find(a =>
-    a.getFlag(MODULE_ID,"generated") === true &&
-    a.getFlag(MODULE_ID,"creatureKey") === creatureKey
-  );
-
+  // Relecture après les attentes ; ne constitue pas un verrou multijoueur.
+  actor = findExisting();
   if (actor && mode === "skip") return actor;
-  if (actor && mode === "replace") { await actor.delete(); actor = null; }
-
-  const oldImages = new Map();
-  if (actor) {
-    for (const i of actor.items ?? []) {
-      if (i.getFlag(MODULE_ID,"generated") !== true) continue;
-      oldImages.set(`${i.getFlag(MODULE_ID,"kind")}::${i.getFlag(MODULE_ID,"entryKey")}`, i.img);
-    }
-    const generated = Array.from(actor.items ?? []).filter(i => i.getFlag(MODULE_ID,"generated") === true);
-    if (generated.length) await actor.deleteEmbeddedDocuments("Item", generated.map(i => i.id));
-  }
-
+  if (actor) throw new Error("H0D P0 : un Actor correspondant est apparu pendant la préparation ; relancer après contrôle MJ.");
   if (!actor) {
     const sys = systemFromTemplate(actorTemplate);
     const tokenSize=tokenDimensionsForCreature(def);
@@ -3460,17 +3513,11 @@ async function buildCreature(creatureKey, {mutationKeys=[], mode="update"}={}) {
     notify("info",`${def.label} : ${resizedSceneTokens} token(s) placé(s) synchronisé(s) en ${canonicalTokenSize.width}×${canonicalTokenSize.height}.`);
   }
 
-  const rows = assembledEntries(def, mutationKeys);
-  const payload = rows.map(({kind,entry}) => {
-    const sig = `${kind}::${entry.key}`;
-    return itemData(entry, kind, oldImages.get(sig) ?? null);
-  });
   const created = payload.length ? await actor.createEmbeddedDocuments("Item", payload) : [];
-  for (let idx=0; idx<created.length; idx++) {
-    const doc = created[idx];
-    const row = rows[idx];
+  const matched=matchCreatureEquipment(plans,created);
+  for (const {doc,row} of matched) {
     const t = itemTemplateForKind(row.kind);
-    await forceTemplateAndProps(doc, t, row.entry.props ?? {});
+    await forceTemplateAndProps(doc, t, row.entry.props ?? {},row.kind);
   }
 
   if (def.sourceFinalPV !== undefined) {
